@@ -106,13 +106,16 @@ pub fn combo(m: Modifiers, key: &str, with_shift: bool) -> String {
 
 /// Shortcuts for interface commands (`ui.*`), which aren't in the engine's keymap: Alt+Q moves
 /// to "Tell me" command search, as in Word for Windows (#819). Not on macOS, where Option+Q types
-/// a character. On macOS ⌘⌥R collapses or expands the ribbon, as in Word for Mac.
+/// a character. On macOS ⌘⌥R collapses or expands the ribbon, as in Word for Mac; elsewhere
+/// Ctrl+F1 does, as in Word for Windows.
 fn ui_shortcut(key: Key, m: Modifiers) -> Option<(&'static str, Value)> {
     let alt_only = m.alt && !m.command && !m.ctrl && !m.mac_cmd && !m.shift;
     let mac_cmd_alt = cfg!(target_os = "macos") && m.mac_cmd && m.alt && !m.ctrl && !m.shift;
+    let ctrl_only = !cfg!(target_os = "macos") && (m.command || m.ctrl) && !m.alt && !m.shift && !m.mac_cmd;
     match key {
         Key::Q if alt_only && !cfg!(target_os = "macos") => Some(("ui.dialog", json!({"name": "commands"}))),
         Key::R if mac_cmd_alt => Some(("ui.collapseRibbon", json!({}))),
+        Key::F1 if ctrl_only => Some(("ui.collapseRibbon", json!({}))),
         _ => None,
     }
 }
@@ -733,6 +736,16 @@ mod tests {
         assert_eq!(ui_shortcut(Key::R, m(true, false, false)), None, "Mod+R aligns right");
         assert_eq!(ui_shortcut(Key::R, m(false, true, false)), None, "Option+R types a character");
         assert_eq!(ui_shortcut(Key::R, m(true, true, true)), None, "Mod+Alt+Shift+R");
+    }
+
+    #[test]
+    fn ctrl_f1_collapses_the_ribbon_off_macos() {
+        let m = |command, alt, shift| egui::Modifiers { command, ctrl: command, alt, shift, ..Default::default() };
+        let collapse = Some(("ui.collapseRibbon", json!({})));
+        assert_eq!(ui_shortcut(Key::F1, m(true, false, false)), if cfg!(target_os = "macos") { None } else { collapse });
+        assert_eq!(ui_shortcut(Key::F1, m(false, false, false)), None, "F1 is Help");
+        assert_eq!(ui_shortcut(Key::F1, m(true, false, true)), None, "Ctrl+Shift+F1");
+        assert_eq!(ui_shortcut(Key::F1, m(true, true, false)), None, "Ctrl+Alt+F1");
     }
 
     #[test]
