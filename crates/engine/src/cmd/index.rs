@@ -23,6 +23,9 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"entry"?: string (the selection), "subentry"?: string, "crossReference"?: "See …", "bookmark"?: page-range bookmark, "bold"?: bool, "italic"?: bool, "all"?: bool (Mark All: every paragraph's first match of "text" or the selection)}"#,
         )
         .key(super::non_mac("Alt+Shift+X")),
+        CommandSpec::new("references.markTocEntry", "Mark Table of Contents Entry", "References › Table of Contents", mark_toc_entry)
+            .params(r#"{"text"?: string (the selection), "level"?: 1-9 (default 1), "identifier"?: letter (table identifier, default C)}"#)
+            .key(super::non_mac("Alt+Shift+O")),
         CommandSpec::new("references.index", "Insert Index", "References › Index", insert_index).params(
             r#"{"type"?: "indented|runIn", "columns"?: 1-4, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "headings"?: bool (letter headings)} (replaces an existing index's settings)"#,
         ),
@@ -102,6 +105,39 @@ fn mark_entry(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.clamp_selection();
     Ok(json!({"entry": main, "marked": marked}))
+}
+
+/// The TC field for `references.markTocEntry` (ECMA-376 §17.16.5.70): `TC "text" \f C \l 2`.
+/// A table of contents lists it when it is built with table entry fields (`"tcFields": true`).
+fn tc_instr(v: &Value, text: &str) -> Result<String, CmdError> {
+    let level = match v.get("level") {
+        None | Some(Value::Null) => 1,
+        Some(l) => l.as_u64().filter(|l| (1..=9).contains(l)).ok_or_else(|| CmdError::Params("`level` must be 1 to 9".into()))?,
+    };
+    let id = match p::str(v, "identifier").map(str::trim) {
+        None | Some("") => 'C',
+        Some(t) => {
+            let mut cs = t.chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+                _ => return Err(CmdError::Params("`identifier` must be one letter".into())),
+            }
+        }
+    };
+    Ok(format!("TC \"{text}\" \\f {id} \\l {level}"))
+}
+
+fn mark_toc_entry(s: &mut Session, v: &Value) -> CmdResult {
+    let text = clean(&p::str(v, "text").map(str::to_string).unwrap_or_else(|| s.selected_text()), 255);
+    if text.is_empty() {
+        return Err(CmdError::Params("select the entry's text or give `text`".into()));
+    }
+    let instr = tc_instr(v, &text)?;
+    let hidden = CharProps { hidden: Some(true), ..Default::default() };
+    let field = InlineObject::Field { instr: instr.clone(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+    let (_, b) = s.sel.ordered();
+    s.doc.insert_object(&b, field, &hidden)?;
+    Ok(json!({"entry": text, "field": instr}))
 }
 
 /// The INDEX field for `references.index`'s parameters: `\h "A"` letter headings, `\c "n"`
@@ -391,6 +427,56 @@ mod tests {
 
     fn index_lines(s: &Session) -> Vec<String> {
         s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).map(|p| p.plain_text()).collect()
+    }
+
+    /// Alt+Shift+O marks the selection as a table of contents entry (a hidden TC field), which a
+    /// table of contents built with table entry fields lists at the chosen level.
+    #[test]
+    fn mark_toc_entry_writes_a_tc_field_the_toc_lists() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot.\nGlaze recipes.\nPresses."));
+        s.run("select.text", &json!({"text": "Glaze recipes"})).unwrap();
+        let r = s.run("references.markTocEntry", &json!({"level": 2})).unwrap();
+        assert_eq!(r["field"], "TC \"Glaze recipes\" \\f C \\l 2");
+        let hidden = s
+            .doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .any(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.starts_with("TC "))));
+        assert!(hidden, "the TC field is in the paragraph");
+        // Bad input is refused, and nothing is marked without text.
+        assert!(s.run("references.markTocEntry", &json!({"level": 0})).is_err());
+        assert!(s.run("references.markTocEntry", &json!({"level": 10})).is_err());
+        assert!(s.run("references.markTocEntry", &json!({"identifier": "AB"})).is_err());
+        assert!(s.run("references.markTocEntry", &json!({"text": "\"\""})).is_err());
+        let r = s.run("references.markTocEntry", &json!({"text": "Presses", "identifier": "f"})).unwrap();
+        assert_eq!(r["field"], "TC \"Presses\" \\f F \\l 1");
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.toc", &json!({"tcFields": true, "headingStyles": false, "outlineLevels": false})).unwrap();
+        let toc: Vec<(String, String)> = s
+            .doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .filter_map(|p| p.props.style.clone().filter(|st| st.starts_with("TOC") && st != "TOCHeading").map(|st| (st, p.plain_text())))
+            .collect();
+        assert!(toc.iter().any(|(st, t)| st == "TOC2" && t.starts_with("Glaze recipes")), "{toc:?}");
+        assert!(toc.iter().any(|(st, t)| st == "TOC1" && t.starts_with("Presses")), "a table without an identifier lists every entry: {toc:?}");
+        if !cfg!(target_os = "macos") {
+            assert_eq!(s.keymap.resolve(&s.registry, "Alt+Shift+O").map(|c| c.id), Some("references.markTocEntry"));
+            assert_eq!(s.keymap.resolve(&s.registry, "Mod+Shift+Q").map(|c| c.id), Some("format.symbolFont"));
+            assert_eq!(s.keymap.resolve(&s.registry, "Mod+Alt+Y").map(|c| c.id), Some("edit.findNext"));
+        }
+    }
+
+    /// Ctrl+Shift+Q puts the selection in the Symbol font.
+    #[test]
+    fn symbol_font_sets_the_font() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.symbolFont", &json!({})).unwrap();
+        let p = s.doc.body[0].as_para().unwrap();
+        assert!(p.runs.iter().all(|r| r.props.font.as_deref() == Some("Symbol")), "{:?}", p.runs);
     }
 
     /// #402: Mark Entry writes XE switches (subentry, bold page, cross-reference, Mark All) and
